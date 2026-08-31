@@ -94,20 +94,13 @@ smart_diancan/
 
 ### 分层思想
 
-```
-浏览器 (Vue3, :3000)
-   │  POST /api/chat
-   ▼
-Vite 代理（剥掉 /api 前缀）
-   │  POST /chat
-   ▼
-接口层 api/main.py        ← 只管协议：参数校验(Pydantic)、状态码、响应格式
-   ▼
-服务层 service/           ← 只管编排：决定调用哪个业务函数
-   ▼
-智能体 agent/             ← 只管决策：LLM 分析意图 → 选工具 → 执行
-   ▼
-工具层 tools/             ← 只管落地：DB / 向量库 / 地图 / LLM 的真正读写
+```mermaid
+flowchart TB
+    U["浏览器 Vue3 (:3000)"] -->|"POST /api/chat"| V["Vite 代理<br/>剥掉 /api 前缀"]
+    V -->|"POST /chat"| L1["接口层 api/main.py<br/>只管协议：参数校验(Pydantic)、状态码、响应格式"]
+    L1 --> L2["服务层 service/<br/>只管编排：决定调用哪个业务函数"]
+    L2 --> L3["智能体 agent/<br/>只管决策：LLM 分析意图 → 选工具 → 执行"]
+    L3 --> L4["工具层 tools/<br/>只管落地：DB / 向量库 / 地图 / LLM 的真正读写"]
 ```
 
 **为什么分层？** 每一层只依赖下一层的函数签名。例如换掉 MySQL 为 PostgreSQL，只需改 `db_tool.py`，接口层/前端完全无感。这是所有后端项目的通用骨架。
@@ -118,46 +111,46 @@ Vite 代理（剥掉 /api 前缀）
 
 以用户在聊天框输入 **"请给我推荐素食系列的菜品"** 为例：
 
-```
-① App.vue  chatAPI.sendMessage(query)
-      → axios.post('/api/chat', {query})
-
-② Vite 代理 → http://127.0.0.1:8000/chat
-
-③ main.py  chat_endpoint()
-      → ChatRequest 校验 {"query": str}
-      → service.smart_chat(query)
-
-④ assistant.chat_with_assistant(query)
-      → analyse_intent_with_retry(query)          ← 第1次 LLM 调用：意图分析
-         LLM 返回 JSON: {"tool_name": "menu_inquiry", "format_query": "推荐素食"}
-         （JSON 解析失败会带错误信息重试，最多3次，仍失败走关键词兜底）
-
-⑤ mcp.menu_inquiry.invoke({"query": "推荐素食"})
-      → search_menu_items_with_ids(...)           ← RAG 检索
-         嵌入模型把问题变成 1024 维向量
-         → Pinecone cosine 检索 top2
-         → 返回 {contents:[菜品文本...], ids:[...], scores:[...]}
-      → 把检索到的菜品文本拼进提示词，call_llm()    ← 第2次 LLM 调用：生成回答
-      → 返回 {"recommendation": "...", "menu_ids": ["5"]}
-
-⑥ chat_endpoint() 按 result 类型封装响应
-      → {"recommendation": "...", "menu_ids": ["5"]}
-
-⑦ App.vue 判断 response.recommendation 存在 → 展示推荐文案
-      → 顺便用 menu_ids 高亮菜品卡片
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant F as App.vue
+    participant B as FastAPI (main.py)
+    participant A as Agent (assistant.py)
+    participant P as Pinecone
+    participant L as LLM
+    U->>F: 输入「推荐素食」
+    F->>B: POST /api/chat {"query":...}
+    Note over B: Vite 代理已剥掉 /api 前缀<br/>ChatRequest 校验通过
+    B->>A: smart_chat(query)
+    A->>A: analyse_intent_with_retry()
+    A->>L: ① 意图分析(第1次LLM调用)
+    L-->>A: {"tool_name":"menu_inquiry",<br/>"format_query":"推荐素食"}
+    A->>P: ② search_menu_items_with_ids<br/>问题向量 → cosine检索 top2
+    P-->>A: {contents:[菜品文本], ids:[...]}
+    A->>L: ③ 检索结果拼入提示词生成回答<br/>(第2次LLM调用)
+    L-->>A: 推荐文案
+    A-->>B: {"recommendation":"...","menu_ids":["5"]}
+    B->>B: isinstance(result, dict) →<br/>封装为 ChatResponse
+    B-->>F: JSON
+    F-->>U: 展示推荐文案<br/>menu_ids 高亮菜品卡片
 ```
 
 **一次对话 = 两次 LLM 调用**：第一次决定"用什么工具"（路由），第二次生成"最终回答"。这是所有 Agent 系统的基本形态，区别只在路由的实现方式（本项目是提示词让 LLM 吐 JSON，LangChain 的 `create_tool_calling_agent` 则由模型原生的 function calling 完成）。
 
 ### 意图分析的三层容错设计（assistant.py 值得精读）
 
-```
- analyse_intent_with_retry()
-   ├─ 第1~3次：LLM 生成 JSON → _clean_json_response() 清洗 → json.loads 校验
-   │            失败时把上次的错误信息拼回提示词，让模型"看着报错改错"
-   └─ 3次全败 → _fallback_intent_analysis() 关键词兜底
-                含"配送/地址"→配送工具；含"推荐/菜品"→菜品工具；否则→常规咨询
+```mermaid
+flowchart TD
+    A["analyse_intent_with_retry(query)"] --> B["调用 LLM 输出 JSON 字符串"]
+    B --> C{"_clean_json_response 清洗后<br/>json.loads + 字段/工具名校验通过?"}
+    C -->|"成功"| D["返回 tool_name + format_query"]
+    C -->|"失败"| E["记录错误信息<br/>拼入下一次提示词<br/>(让模型看着报错改错)"]
+    E --> F{"已重试 3 次?"}
+    F -->|"否 · sleep(1s)"| B
+    F -->|"是"| G["关键词兜底 _fallback_intent_analysis<br/>含'配送/地址' → 配送工具<br/>含'推荐/菜品' → 菜品工具<br/>否则 → 常规咨询"]
+    G --> H["返回工具选择(不依赖LLM, 保证系统可用)"]
 ```
 
 > **学习要点**：LLM 输出是不可靠输入。生产系统必须假设"模型会吐出坏 JSON"，重试时把错误信息喂回去（self-healing），并永远准备一个不依赖 LLM 的兜底路径。
@@ -203,11 +196,22 @@ with DataBaseConnection() as db:
 
 三个函数构成一条配送链：
 
-```
-check_delivery_range(地址, 模式)
-   ├── geocode_address()      地址 → 经纬度        (/v3/geocode/geo)
-   └── calculate_distance()   餐厅坐标 → 用户坐标   (/v5/direction/walking|electrobike|driving)
-          → 距离(米) 与 DELIVERY_RADIUS(米) 比较 → in_range
+```mermaid
+flowchart TD
+    A["check_delivery_range(地址, 模式)"] --> B["geocode_address(地址)<br/>GET /v3/geocode/geo"]
+    B --> C{"status == 1 ?"}
+    C -->|"否"| E["return status=fail + message"]
+    C -->|"是"| F["得到用户地址经纬度"]
+    F --> G["calculate_distance(餐厅坐标, 用户坐标, 模式)<br/>walking / electrobike / driving"]
+    G --> H{"status == 1 ?"}
+    H -->|"否"| E
+    H -->|"是"| I{"distance(米) ≤ DELIVERY_RADIUS(米) ?"}
+    I -->|"是"| J["in_range = True"]
+    I -->|"否"| K["in_range = False"]
+    J --> L["返回 distance(km) / duration /<br/>formatted_address / message"]
+    K --> L
+    L2["每次外呼都经过 safe_request:<br/>Retry(total=3, backoff=1) 失败 1s/2s/4s 退避<br/>SSL错误自动降级 HTTP 重试"] -.-> B
+    L2 -.-> G
 ```
 
 值得学习的三个工程细节：
@@ -264,23 +268,22 @@ RAG（Retrieval-Augmented Generation）= 检索增强生成。解决的问题是
 
 ### 7.1 离线入库流程（upsert_menu_data）
 
-```
-MySQL 菜品表
-   │ get_all_menu_items(): 每道菜拼成一行文本
-   │   "菜品ID:1|菜品名称:宫保鸡丁|价格:¥28.00|分类:川菜|辣度:中辣|..."
-   ▼
-RecursiveCharacterTextSplitter(chunk_size=100, separators=["\n"])
-   │ 按 \n 切 → 天然每行 = 一道菜，不把一道菜切成两半
-   ▼
-嵌入模型 BAAI/bge-m3  →  每块文本 → 1024 维浮点向量
-   ▼
-Pinecone upsert: (唯一id, 向量, metadata{原文, 行号, 类型})
+```mermaid
+flowchart LR
+    A["MySQL menu_items<br/>WHERE is_available = 1"] --> B["get_all_menu_items()<br/>每道菜格式化为一行文本"]
+    B --> C["RecursiveCharacterTextSplitter<br/>chunk_size=100 · 按换行符切分<br/>→ 一行 = 一道菜 = 一个chunk"]
+    C --> D["嵌入模型 BAAI/bge-m3<br/>文本 → 1024 维浮点向量"]
+    D --> E["Pinecone upsert<br/>(唯一id, 向量, metadata{原文,行号,类型})"]
 ```
 
 ### 7.2 在线检索流程（search_similar_menu_item）
 
-```
-用户问题 → 同一个嵌入模型变向量 → index.query(vector, top_k=2) → 命中的 metadata.content
+```mermaid
+flowchart LR
+    Q["用户问题<br/>「推荐素食」"] --> E["同一个嵌入模型 bge-m3<br/>问题 → 1024 维向量"]
+    E --> F["Pinecone index.query<br/>cosine 相似度 · top_k=2"]
+    F --> G["取回 metadata.content<br/>正则提取「菜品ID:数字」"]
+    G --> H["拼入提示词<br/>→ LLM 生成推荐回答"]
 ```
 
 ### 7.3 精读要点
@@ -345,6 +348,18 @@ server: {
 ```
 
 前端永远请求同源的 `/api/*`，代理转发是服务器对服务器，不经过浏览器同源策略。**这是开发期最省事的跨域方案**；生产环境则由 Nginx 承担同样角色。
+
+```mermaid
+sequenceDiagram
+    actor U as 浏览器(同源 :3000)
+    participant V as Vite Dev Server
+    participant S as FastAPI 后端(:8000)
+    U->>V: GET /api/menu/list<br/>(同源请求, 不触发 CORS 检查)
+    Note over V: 反向代理: 服务器对服务器转发<br/>URL 重写 /api/menu/list → /menu/list
+    V->>S: GET /menu/list
+    S-->>V: JSON
+    V-->>U: JSON(响应仍来自同源, 浏览器直接放行)
+```
 
 ### 9.2 Axios 统一封装（src/api/index.js)
 

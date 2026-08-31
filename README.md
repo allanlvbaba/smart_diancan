@@ -15,28 +15,62 @@
 
 ## 🏗️ 架构一览
 
-```
-浏览器 (Vue3 + Element Plus, :3000)
-        │  /api/*
-        ▼
-Vite 代理（开发期跨域方案）
-        ▼
-FastAPI 接口层 (:8000)          api/main.py
-        ▼
-服务层                           service/diancan_service.py
-        ▼
-智能体 Agent                     agent/assistant.py
-   ├─ LLM 意图分析（JSON路由 + 重试 + 关键词兜底）
-   └─ 工具执行                   agent/mcp.py (@tool)
-        ▼
-工具层 tools/
-   ├── llm_tool.py       通用 LLM 调用（OpenAI 兼容协议）
-   ├── pinecone_tool.py  RAG：嵌入/入库/相似检索
-   ├── db_tool.py        MySQL 菜品查询
-   └── amap_tool.py      高德地图（地理编码/路径规划）
+```mermaid
+flowchart TB
+    U["🖥️ 浏览器<br/>Vue 3 + Element Plus (:3000)"]
+    V["⚡ Vite 代理<br/>/api/* → :8000，剥掉 /api 前缀"]
+    subgraph BE["FastAPI 后端 (:8000)"]
+        API["接口层 api/main.py<br/>Pydantic 校验 / 响应封装"]
+        SVC["服务层 service/"]
+        AG["智能体 agent/assistant.py<br/>意图分析 → 选工具 → 执行"]
+    end
+    subgraph TOOLS["工具层 tools/"]
+        LLM["llm_tool<br/>通用 LLM 调用"]
+        RAG["pinecone_tool<br/>向量检索 (RAG)"]
+        DB["db_tool<br/>MySQL 菜品查询"]
+        MAP["amap_tool<br/>高德地图"]
+    end
+    subgraph EXT["外部服务"]
+        LLM2["对话 LLM<br/>Qwen2.5-7B"]
+        PC["Pinecone"]
+        MY["MySQL menu 库"]
+        GA["高德开放平台"]
+    end
+    U --> V --> API --> SVC --> AG
+    AG -->|"菜品推荐"| RAG
+    AG -->|"生成回答"| LLM
+    AG -->|"配送查询"| MAP
+    SVC --> DB
+    LLM --> LLM2
+    RAG --> PC
+    DB --> MY
+    MAP --> GA
 ```
 
-一次菜品推荐 = **两次 LLM 调用**：第一次路由意图，第二次基于检索到的菜品上下文生成回答。
+一次菜品推荐 = **两次 LLM 调用**：第一次路由意图，第二次基于检索到的菜品上下文生成回答。完整时序如下：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant F as Vue 前端
+    participant B as FastAPI
+    participant A as Agent
+    participant P as Pinecone
+    participant L as LLM
+    U->>F: 输入「推荐素食」
+    F->>B: POST /api/chat
+    B->>A: smart_chat(query)
+    A->>L: ① 意图分析
+    L-->>A: {"tool_name":"menu_inquiry"}
+    A->>P: ② 语义检索 top_k=2
+    P-->>A: 菜品文本 + menu_ids
+    A->>L: ③ 基于检索结果生成回答
+    L-->>A: 推荐文案
+    A-->>B: {"recommendation":"...","menu_ids":["5"]}
+    B-->>F: JSON 响应
+    F-->>U: 展示推荐 + 高亮菜品卡片
+```
 
 ## 🛠️ 技术栈
 
